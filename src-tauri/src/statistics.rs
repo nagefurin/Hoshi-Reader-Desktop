@@ -25,6 +25,38 @@ pub struct ReadingSession {
 }
 
 impl ReadingSession {
+    pub fn reconcile(sessions: &mut Sessions, key: &str, reset_time: i64) {
+        for day in StatisticsDay::grouped(sessions, reset_time) {
+            let id = TtuStatistics::legacy_id(key, &day.date.to_string());
+            let Some(change) = sessions.get_mut(&id) else {
+                continue;
+            };
+            let Some(legacy) = &mut change.value else {
+                continue;
+            };
+            let end = legacy.ended_at;
+            let mut first = end;
+            for (other, item) in day.sessions {
+                let Some(session) = item.value else { continue };
+                if other == id || session.started_at >= end {
+                    continue;
+                }
+                first = first.min(session.started_at);
+                legacy.characters_read -= session.characters_read;
+                legacy.reading_time -= session.reading_time;
+            }
+            if first == end {
+                continue;
+            }
+            legacy.ended_at = first;
+            legacy.started_at = legacy.started_at.min(first);
+            if legacy.characters_read <= 0 || legacy.reading_time <= 0.0 {
+                change.value = None;
+            }
+            change.modified = library::now_ms();
+        }
+    }
+
     pub fn has_activity(&self) -> bool {
         self.characters_read > 0 || self.reading_time > 0.0
     }
@@ -116,6 +148,7 @@ pub fn set_statistics_reset_time(minutes: i64) {
 }
 
 pub fn load(root: &Path) -> Sessions {
+    crate::sync::storage::wait_for_writes();
     let path = root.join(STATISTICS_FILE);
     if let Some(sessions) = library::read_json::<Sessions>(&path) {
         return sessions;
@@ -124,9 +157,9 @@ pub fn load(root: &Path) -> Sessions {
     let Some(daily) = library::read_json::<Vec<TtuStatistics>>(&path) else {
         return HashMap::new();
     };
-    let key = root.file_name().unwrap().to_string_lossy();
+    let key = library::folder_key(root);
     let sessions = TtuStatistics::legacy_sessions(&daily, &key);
-    library::write_json(&path, &sessions).ok();
+    library::write_book_json(&path, &sessions).ok();
     sessions
 }
 
@@ -138,12 +171,17 @@ pub fn load_folder(app: &AppHandle, folder: &str) -> Sessions {
     load(&root)
 }
 
-pub fn save(app: &AppHandle, sessions: &Sessions, folder: &str) {
+fn save(
+    store: &mut crate::sync::storage::SyncStorage,
+    app: &AppHandle,
+    sessions: &Sessions,
+    folder: &str,
+) {
     let Some(root) = book_directory(app, folder).or_else(|| archived_book_directory(app, folder))
     else {
         return;
     };
-    library::write_json(&root.join(STATISTICS_FILE), sessions).ok();
+    crate::sync::storage::save_json(root.join(STATISTICS_FILE), sessions.clone()).ok();
     if root
         .parent()
         .and_then(Path::file_name)
@@ -152,12 +190,11 @@ pub fn save(app: &AppHandle, sessions: &Sessions, folder: &str) {
     {
         fs::remove_file(root.join(STATISTICS_COVER)).ok();
     }
-    crate::sync::storage::shared()
-        .handle_sessions_change(folder, sessions)
-        .ok();
+    store.handle_sessions_change(folder, sessions).ok();
 }
 
 pub fn delete(app: &AppHandle, ids: &[String], folder: &str) {
+    let mut store = crate::sync::storage::shared();
     let mut sessions = load_folder(app, folder);
     for id in ids {
         if sessions
@@ -173,7 +210,7 @@ pub fn delete(app: &AppHandle, ids: &[String], folder: &str) {
             );
         }
     }
-    save(app, &sessions, folder);
+    save(&mut store, app, &sessions, folder);
 }
 
 pub fn archive(app: &AppHandle, book: &BookMetadata) -> Result<(), String> {
@@ -185,7 +222,8 @@ pub fn archive(app: &AppHandle, book: &BookMetadata) -> Result<(), String> {
 
     let sessions = SyncBook::merge_records(&load(&root), &load(&destination));
     fs::create_dir_all(&destination).map_err(|error| error.to_string())?;
-    library::write_json(&destination.join(STATISTICS_FILE), &sessions)?;
+    crate::sync::storage::save_json(destination.join(STATISTICS_FILE), sessions.clone())
+        .map_err(|error| error.to_string())?;
 
     let mut metadata = BookMetadata::new(
         library::display_title(book),
@@ -216,7 +254,8 @@ pub fn restore(app: &AppHandle, folder: &str) -> Result<(), String> {
     };
 
     let sessions = SyncBook::merge_records(&load(&root), &load(&archived));
-    library::write_json(&root.join(STATISTICS_FILE), &sessions)?;
+    crate::sync::storage::save_json(root.join(STATISTICS_FILE), sessions)
+        .map_err(|error| error.to_string())?;
     if let Some(mut metadata) = library::load_metadata_at(&root)
         && let Some(completed) =
             library::load_metadata_at(&archived).and_then(|archived| archived.completed)
@@ -342,6 +381,7 @@ pub fn save_reading_session(
     session_id: String,
     session: ReadingSession,
 ) -> Sessions {
+    let mut store = crate::sync::storage::shared();
     let mut sessions = load_folder(&app, &folder);
     if sessions
         .get(&session_id)
@@ -362,7 +402,7 @@ pub fn save_reading_session(
                 value: Some(session),
             },
         );
-        save(&app, &sessions, &folder);
+        save(&mut store, &app, &sessions, &folder);
     }
     sessions
 }
@@ -375,6 +415,7 @@ pub fn edit_reading_session(
     characters_read: Option<i64>,
     reading_time: Option<f64>,
 ) {
+    let mut store = crate::sync::storage::shared();
     let mut sessions = load_folder(&app, &folder);
     let Some(Some(mut session)) = sessions.get(&id).map(|change| change.value.clone()) else {
         return;
@@ -395,7 +436,7 @@ pub fn edit_reading_session(
             value: Some(session),
         },
     );
-    save(&app, &sessions, &folder);
+    save(&mut store, &app, &sessions, &folder);
 }
 
 #[tauri::command]

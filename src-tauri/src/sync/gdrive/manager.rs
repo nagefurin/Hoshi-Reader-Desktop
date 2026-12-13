@@ -17,7 +17,7 @@ use crate::sync::storage::{self, SyncStorage};
 use crate::sync::task::{self, SyncTask};
 use crate::sync::{app, auth};
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct GoogleDriveSyncCache {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,6 +83,7 @@ pub(super) struct Flow {
     pub(super) total: u64,
     pub(super) counted: HashSet<String>,
     speed: f64,
+    average_speed: f64,
     sampled: Option<(Instant, u64)>,
     started: Option<Instant>,
 }
@@ -95,8 +96,10 @@ impl Flow {
         }
         let remaining = self
             .started
-            .filter(|started| started.elapsed() >= Duration::from_secs(60) && self.speed > 1.0)
-            .map(|_| ((self.total - done) as f64 / self.speed) as u64);
+            .filter(|started| {
+                started.elapsed() >= Duration::from_secs(60) && self.average_speed > 1.0
+            })
+            .map(|_| ((self.total - done) as f64 / self.average_speed) as u64);
         Some(FlowView {
             done,
             total: self.total,
@@ -112,7 +115,15 @@ impl Flow {
             let elapsed = now.duration_since(at).as_secs_f64();
             if elapsed > 0.0 {
                 let rate = done.saturating_sub(previous) as f64 / elapsed;
-                self.speed += (rate - self.speed) * (elapsed / 30.0).min(1.0);
+                let average = |speed: f64, seconds: f64| {
+                    if speed > 0.0 {
+                        speed + (rate - speed) * (elapsed / seconds).min(1.0)
+                    } else {
+                        rate
+                    }
+                };
+                self.speed = average(self.speed, 5.0);
+                self.average_speed = average(self.average_speed, 30.0);
             }
         }
         if done > 0 {
@@ -216,7 +227,7 @@ pub(super) fn record_book(key: &str, phase: Phase, result: SyncResult<()>) -> Sy
         return Err(error);
     }
     let deleted = store()
-        .state
+        .state()
         .books
         .get(key)
         .is_some_and(|record| record.deleted);
@@ -322,7 +333,7 @@ fn queue(manager: &GoogleDriveSyncManager) -> Vec<QueueItem> {
 
 pub(super) fn book_title(key: &str, deleted: bool) -> String {
     library::load_metadata_at(&SyncStorage::book_directory(key, deleted))
-        .map(|metadata| metadata.title)
+        .map(|metadata| library::display_title(&metadata))
         .unwrap_or_else(|| key.to_string())
 }
 
@@ -353,6 +364,12 @@ pub fn init() {
         .and_then(|data| sync_format::decode(&data).ok())
         .unwrap_or_default();
     store().prepare_library().ok();
+}
+
+pub fn resume() {
+    if !shared().stopped {
+        start();
+    }
 }
 
 pub fn start() {
@@ -387,6 +404,20 @@ pub async fn pause() {
         poll_task.cancel();
     }
     sync(None).await;
+}
+
+pub(super) async fn stop_file_transfers() {
+    let task = shared().file_transfer_task.clone();
+    if let Some(task) = task {
+        task.cancel();
+        task.value().await;
+    }
+    files::wait_for_priority_downloads().await;
+}
+
+pub fn reset_cursor() -> SyncResult<()> {
+    shared().cache.cursor = None;
+    save_cache()
 }
 
 pub async fn stop() {
@@ -490,7 +521,7 @@ async fn resolve_attach(choice: AttachChoice) -> SyncResult<()> {
     }
     let layout = drive::layout().await?;
     if let AttachChoice::Cloud = choice {
-        clear_library()?;
+        store().clear_library()?;
     }
     {
         let mut manager = shared();
@@ -502,28 +533,13 @@ async fn resolve_attach(choice: AttachChoice) -> SyncResult<()> {
     save_cache()
 }
 
-fn clear_library() -> SyncResult<()> {
-    for book in library::load_all_books(app()) {
-        let key: String = book.folder.nfc().collect();
-        app()
-            .emit("sync://book-replaced", json!({ "key": key }))
-            .ok();
-    }
-    let books = library::books_dir(app());
-    std::fs::remove_dir_all(&books)?;
-    std::fs::create_dir_all(&books)?;
-    store().reload();
-    storage::post_books_changed();
-    Ok(())
-}
-
 pub fn reset_connection(restoring_backup: bool) -> SyncResult<()> {
     if restoring_backup {
         store().reload();
     }
 
     store().prepare_library()?;
-    remove_placeholders()?;
+    store().remove_placeholders()?;
     store().reset_sync_state()?;
     {
         let mut manager = shared();
@@ -541,19 +557,19 @@ pub fn reset_connection(restoring_backup: bool) -> SyncResult<()> {
 }
 
 pub fn schedule() {
-    if !enabled() {
-        return;
-    }
     let mut manager = shared();
-    if manager.state_task.is_some() || manager.debounce_task.is_some() {
+    if manager.state_task.is_some() || manager.debounce_task.is_some() || !enabled_with(&manager) {
         return;
     }
     let debounce_task = SyncTask::spawn(async {
         task::sleep(Duration::from_secs(30)).await.ok();
-        if task::is_cancelled() {
-            return;
+        {
+            let mut manager = shared();
+            if task::is_cancelled() {
+                return;
+            }
+            manager.debounce_task = None;
         }
-        shared().debounce_task = None;
         sync(None).await;
     });
     manager.debounce_task = Some(debounce_task.clone());
@@ -562,44 +578,46 @@ pub fn schedule() {
 }
 
 pub async fn sync(book: Option<BookMetadata>) {
-    if !enabled() {
-        return;
-    }
-    let previous = shared().state_task.clone();
-    if book.is_none()
-        && let Some(previous) = previous
-    {
-        previous.value().await;
-        return;
-    }
-
-    if let Some(debounce_task) = shared().debounce_task.take() {
-        debounce_task.cancel();
-    }
-    if book.is_some()
-        && let Some(previous) = &previous
-    {
-        previous.cancel();
-    }
-
     let is_book = book.is_some();
-    let task = SyncTask::spawn(async move {
-        if let Some(previous) = &previous {
-            previous.value().await;
+    let (task, started) = {
+        let mut manager = shared();
+        if !enabled_with(&manager) {
+            return;
         }
-
-        if let Err(error) = state::run(book).await
-            && !task::is_cancelled()
-        {
-            let mut manager = shared();
-            fail_run(&mut manager, &error);
-            if let Some(file_transfer_task) = &manager.file_transfer_task {
-                file_transfer_task.cancel();
+        if !is_book && let Some(previous) = &manager.state_task {
+            (previous.clone(), false)
+        } else {
+            if let Some(debounce) = manager.debounce_task.take() {
+                debounce.cancel();
             }
-        }
-    });
+            let previous = manager.state_task.take();
+            if let Some(previous) = &previous {
+                previous.cancel();
+            }
+            let task = SyncTask::spawn(async move {
+                if let Some(previous) = &previous {
+                    previous.value().await;
+                }
 
-    shared().state_task = Some(task.clone());
+                if let Err(error) = state::run(book).await
+                    && !task::is_cancelled()
+                {
+                    let mut manager = shared();
+                    fail_run(&mut manager, &error);
+                    if let Some(file_transfer_task) = &manager.file_transfer_task {
+                        file_transfer_task.cancel();
+                    }
+                }
+            });
+
+            manager.state_task = Some(task.clone());
+            (task, true)
+        }
+    };
+    if !started {
+        task.value().await;
+        return;
+    }
     task.start();
     publish();
     task.value().await;
@@ -607,6 +625,9 @@ pub async fn sync(book: Option<BookMetadata>) {
     if !task.is_cancelled() {
         let succeeded = {
             let mut manager = shared();
+            if task.is_cancelled() {
+                return;
+            }
             manager.state_task = None;
             manager.error_message.is_none()
                 && !manager
@@ -618,7 +639,8 @@ pub async fn sync(book: Option<BookMetadata>) {
 
         let pending = {
             let store = store();
-            store.state.books.values().any(|record| record.pending) || store.state.shelves_pending
+            store.state().books.values().any(|record| record.pending)
+                || store.state().shelves_pending
         };
         if is_book || (succeeded && pending) {
             schedule();

@@ -9,6 +9,7 @@ mod crash;
 mod css;
 mod dict;
 mod fonts;
+mod hachidori;
 mod highlights;
 mod ime;
 mod library;
@@ -72,7 +73,12 @@ pub fn run() {
                 responder.respond(sasayaki::audiobook_protocol(&app, request));
             });
         })
-        .register_uri_scheme_protocol("image", dict::image_protocol)
+        .register_asynchronous_uri_scheme_protocol("image", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(dict::image_protocol(&app, request));
+            });
+        })
         .register_asynchronous_uri_scheme_protocol("audio", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             let uri = request.uri().to_string();
@@ -175,6 +181,8 @@ pub fn run() {
             dict::save_collapsed_dictionaries,
             dict::lookup,
             dict::lookup_kanji,
+            dict::list_hachidori_dictionaries,
+            hachidori::set_hachidori,
             dict::import_dictionaries,
             dict::update_dictionaries,
             dict::list_dictionaries,
@@ -202,6 +210,7 @@ pub fn run() {
             sync::sync_clear_cache,
             sync::sync_authenticated,
             sync::gdrive::gdrive_sync_start,
+            sync::gdrive::gdrive_sync_resume,
             sync::gdrive::gdrive_sync_pause,
             sync::gdrive::gdrive_sync_stop,
             sync::gdrive::gdrive_sync_now,
@@ -214,6 +223,8 @@ pub fn run() {
             sync::open_external,
         ])
         .setup(|app| {
+            use tauri::Manager;
+            app.manage(hachidori::Hachidori::new(app.handle().clone()));
             library::import_portable_books(app.handle())?;
             #[cfg(windows)]
             sync::gdrive::manager::migrate_legacy_cache(app.handle());
@@ -258,6 +269,7 @@ pub fn run() {
                     )
                     .await
                     .ok();
+                    sync::storage::wait_for_writes();
                     app.exit(0);
                 });
             }

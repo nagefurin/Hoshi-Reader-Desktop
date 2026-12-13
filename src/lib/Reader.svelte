@@ -58,7 +58,7 @@
   import { ttsConfig, saveTtsConfig } from "./ttsConfig.svelte";
   import { SasayakiPlayer } from "./sasayakiPlayer.svelte";
   import MatchDialog from "./MatchDialog.svelte";
-  import { dictConfig } from "./dictConfig.svelte";
+  import { dictConfig, frequencySortDictionary } from "./dictConfig.svelte";
   import { hotkeyConfig, normalizeHotkey, readerHotkeys } from "./hotkeyConfig.svelte";
   import { statsConfig } from "./statsConfig.svelte";
   import { syncConfig } from "./syncConfig.svelte";
@@ -760,7 +760,7 @@
       maxResults: dictConfig.maxResults,
       scanLength: dictConfig.scanLength,
       frequencySortOrder: dictConfig.frequencySortOrder,
-      frequencySortDictionary: dictConfig.frequencySortDictionary,
+      frequencySortDictionary: frequencySortDictionary(),
     });
   }
 
@@ -989,19 +989,22 @@
   stats.loadSessions();
   if (statsConfig.statisticsAutostartMode === "On" && !(() => completed)()) stats.startTracking();
 
-  (async () => {
+  async function loadReader(closed: () => boolean) {
     if (syncOnOpen) {
       const book = skipSyncOnOpen
         ? (await invoke<BookMetadata[]>("list_books")).find((book) => book.id === id)
         : await invoke<BookMetadata | null>("gdrive_sync_book", { id });
-      if (bookDeleted || !book?.epub) {
+      if (closed() || bookDeleted) return;
+      if (!book?.epub) {
         closeDeletedBook();
         return;
       }
     }
     if (sasayaki) await sasayaki.load();
+    if (closed() || bookDeleted) return;
     frames = [{ key: 0, src: frameSrc() }];
-  })();
+    stats.resetTrackingBaseline();
+  }
 
   function closeDeletedBook() {
     stats.stopTracking();
@@ -1087,7 +1090,12 @@
         if (payload.key === syncKey) reloadSyncedMatch();
       }),
     ];
+    let closed = false;
+    void Promise.all(unlisten).then(() => {
+      if (!closed) return loadReader(() => closed);
+    });
     return () => {
+      closed = true;
       for (const promise of unlisten) promise.then((fn) => fn());
     };
   });
@@ -1298,9 +1306,12 @@
 
   $effect(() => {
     const unlisten = getCurrentWindow().onCloseRequested(async (event) => {
-      if (isMac) event.preventDefault();
-      await stats.stopTracking();
-      if (isMac) onClose();
+      if (isMac) {
+        event.preventDefault();
+        onClose();
+      } else {
+        await stats.stopTracking();
+      }
     });
     return () => {
       unlisten.then((fn) => fn());
@@ -1951,10 +1962,11 @@
       window.removeEventListener("resize", onResize);
       window.removeEventListener("wheel", onWheel);
       invoke("set_sideways_wheel", { enable: false });
-      stats.flushStats();
+      const saved = stats.stopTracking();
       clearTimeout(settleTimer);
       clearTimeout(frameCleanupTimer);
       sasayaki?.dispose();
+      if (syncConfig.enableSync) void saved.then(() => invoke("gdrive_sync_now"));
       if (fullscreen) getCurrentWindow().setFullscreen(false);
     };
   });
@@ -2054,10 +2066,7 @@
         <button
           class="btn btn-ghost btn-sm btn-square text-base-content/60"
           title="Bookshelf"
-          onclick={() => {
-            stats.stopTracking();
-            onClose();
-          }}
+          onclick={onClose}
         >
           <ArrowLeft class="size-4" />
         </button>
