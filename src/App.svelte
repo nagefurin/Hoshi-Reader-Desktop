@@ -65,8 +65,6 @@
   let books = $state<BookMetadata[]>([]);
   let current = $state<OpenedBook | null>(null);
   let view = $state<AppView>("books");
-  let settingsClickCount = $state(0);
-  let navigateCallbackCount = $state(0);
   let source = $state<ShelfSource>({ kind: "home" });
   let settingsTab = $state<SettingsTab>("dictionaries");
   let manageShelves = $state<ReturnType<typeof ManageShelves>>();
@@ -351,13 +349,7 @@
   <div class="flex h-full">
     <Rail
       {view}
-      onNavigate={(v) => {
-        navigateCallbackCount += 1;
-        console.info("[navigation] callback received:", v, "previous:", view);
-        view = v;
-        console.info("[navigation] state after request:", view);
-      }}
-      onSettingsClick={() => (settingsClickCount += 1)}
+      onNavigate={(v) => (view = v)}
       syncEnabled={syncConfig.enableSync}
       {syncAuthenticated}
       {syncIsSyncing}
@@ -437,10 +429,6 @@
         {/snippet}
       </SourceList>
     {/if}
-
-    <div class="fixed bottom-2 right-2 z-[9999] rounded bg-neutral px-2 py-1 font-mono text-xs text-neutral-content shadow" data-navigation-debug>
-      navigation debug: view={view} | hasSource={String(hasSource)} | gearClicks={settingsClickCount} | navigateCalls={navigateCallbackCount}
-    </div>
 
     <main class="relative min-w-0 flex-1">
       {#if view === "books"}
