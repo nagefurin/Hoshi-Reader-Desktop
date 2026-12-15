@@ -6,6 +6,7 @@
   let {
     view,
     onNavigate,
+    onSettingsClick,
     syncEnabled,
     syncAuthenticated,
     syncIsSyncing,
@@ -13,6 +14,7 @@
   }: {
     view: AppView;
     onNavigate: (view: AppView) => void;
+    onSettingsClick: () => void;
     syncEnabled: boolean;
     syncAuthenticated: boolean;
     syncIsSyncing: boolean;
@@ -32,7 +34,7 @@
   const item = "tooltip tooltip-right mx-auto flex size-11 items-center justify-center p-0";
 </script>
 
-<aside class="flex w-18 shrink-0 flex-col border-r border-base-300 bg-base-200">
+<aside class="relative z-20 flex w-18 shrink-0 flex-col border-r border-base-300 bg-base-200">
   <Titlebar class="bg-base-200" />
   <ul class="{menu} flex-1 pt-2">
     {#each destinations as [id, label, Icon] (id)}
@@ -69,7 +71,11 @@
       <button
         class="{item} {view === 'settings' ? 'menu-active' : ''}"
         data-tip="Settings"
-        onclick={() => onNavigate("settings")}
+        onclick={() => {
+          console.info("[navigation] Settings button handler fired");
+          onSettingsClick();
+          onNavigate("settings");
+        }}
       >
         <Settings class="size-6 {view === 'settings' ? '' : 'opacity-55'}" />
       </button>
