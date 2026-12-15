@@ -65,6 +65,7 @@
   let books = $state<BookMetadata[]>([]);
   let current = $state<OpenedBook | null>(null);
   let view = $state<AppView>("books");
+  let settingsClickCount = $state(0);
   let source = $state<ShelfSource>({ kind: "home" });
   let settingsTab = $state<SettingsTab>("dictionaries");
   let manageShelves = $state<ReturnType<typeof ManageShelves>>();
@@ -354,6 +355,7 @@
         view = v;
         console.info("[navigation] state after request:", view);
       }}
+      onSettingsClick={() => (settingsClickCount += 1)}
       syncEnabled={syncConfig.enableSync}
       {syncAuthenticated}
       {syncIsSyncing}
@@ -435,7 +437,7 @@
     {/if}
 
     <div class="fixed bottom-2 right-2 z-[9999] rounded bg-neutral px-2 py-1 font-mono text-xs text-neutral-content shadow" data-navigation-debug>
-      navigation debug: view={view} | hasSource={String(hasSource)}
+      navigation debug: view={view} | hasSource={String(hasSource)} | gearClicks={settingsClickCount}
     </div>
 
     <main class="relative min-w-0 flex-1">
