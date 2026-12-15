@@ -349,7 +349,11 @@
   <div class="flex h-full">
     <Rail
       {view}
-      onNavigate={(v) => (view = v)}
+      onNavigate={(v) => {
+        console.info("[navigation] requested:", v, "previous:", view);
+        view = v;
+        console.info("[navigation] state after request:", view);
+      }}
       syncEnabled={syncConfig.enableSync}
       {syncAuthenticated}
       {syncIsSyncing}
@@ -429,6 +433,10 @@
         {/snippet}
       </SourceList>
     {/if}
+
+    <div class="fixed bottom-2 right-2 z-[9999] rounded bg-neutral px-2 py-1 font-mono text-xs text-neutral-content shadow" data-navigation-debug>
+      navigation debug: view={view} | hasSource={String(hasSource)}
+    </div>
 
     <main class="relative min-w-0 flex-1">
       {#if view === "books"}
