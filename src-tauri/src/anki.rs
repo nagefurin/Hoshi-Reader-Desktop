@@ -584,7 +584,7 @@ pub struct PopupAnkiConfig {
     card_format_count: usize,
     valid_format_flags: Vec<bool>,
     card_format_icons: Vec<String>,
-    sasayaki_audio_formats: Vec<bool>,
+    tts_audio_formats: Vec<bool>,
     excluded_dictionaries: Vec<String>,
     needs_audio: bool,
     audio_sources: Vec<AudioSource>,
@@ -604,8 +604,11 @@ pub fn anki_config(app: AppHandle) -> PopupAnkiConfig {
         card_format_count: if config.disabled { 0 } else { formats.len() },
         valid_format_flags: valid_format_flags(&config, formats),
         card_format_icons: formats.iter().map(|f| f.icon.clone()).collect(),
-        sasayaki_audio_formats: config.card_formats.iter().map(|format| {
-            format.field_mappings.values().any(|mapping| mapping == "{sasayaki-audio}")
+        tts_audio_formats: config.card_formats.iter().map(|format| {
+            format.field_mappings.values().any(|mapping| matches!(
+                mapping.as_str(),
+                "{sasayaki-audio}" | "{sasayaki-cue-audio}" | "{tts-audio}"
+            ))
         }).collect(),
         excluded_dictionaries: dict::term_dict_categories(&app)
             .into_iter()
@@ -943,6 +946,7 @@ pub async fn anki_mine(
     let mut audio_fields: Vec<String> = Vec::new();
     let mut sasayaki_audio_fields: Vec<String> = Vec::new();
     let mut sasayaki_cue_audio_fields: Vec<String> = Vec::new();
+    let mut tts_audio_fields: Vec<String> = Vec::new();
     let mut picture_fields: Vec<String> = Vec::new();
     for (field, mapping) in &format.field_mappings {
         if mapping == "{audio}" {
@@ -957,6 +961,11 @@ pub async fn anki_mine(
         }
         if mapping == "{sasayaki-cue-audio}" {
             sasayaki_cue_audio_fields.push(field.clone());
+            fields.insert(field.clone(), String::new());
+            continue;
+        }
+        if mapping == "{tts-audio}" {
+            tts_audio_fields.push(field.clone());
             fields.insert(field.clone(), String::new());
             continue;
         }
@@ -1014,12 +1023,63 @@ pub async fn anki_mine(
         }
     }
 
+    // Without an aligned Sasayaki cue, keep the upstream sentence-audio fallback:
+    // a cue-audio field receives the available full-sentence audio instead.
     if sasayaki_cue.is_none() {
         sasayaki_audio_fields.append(&mut sasayaki_cue_audio_fields);
     }
     let want_sentence = !sasayaki_audio_fields.is_empty();
     let want_cue = !sasayaki_cue_audio_fields.is_empty();
-    if (want_sentence || want_cue)
+
+    // TTS is a separate, explicit mapping. Also keep filling the legacy
+    // {sasayaki-audio} sentence field when TTS is the active reader source.
+    let mut tts_target_fields = sasayaki_audio_fields.clone();
+    tts_target_fields.extend(tts_audio_fields);
+    if matches!(context.sentence_audio_source, SentenceAudioSource::Tts)
+        && !tts_target_fields.is_empty()
+    {
+        let mime = match context.tts_audio_format.as_deref() {
+            Some("mp3") => Some("audio/mpeg"),
+            Some("wav") => Some("audio/wav"),
+            _ => None,
+        };
+        let decoded_parts: Option<Vec<Vec<u8>>> = mime.and_then(|_| {
+            context.tts_audio_parts.iter().map(|encoded| {
+                let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+                if bytes.is_empty() || bytes.len() > 16 * 1024 * 1024 {
+                    return None;
+                }
+                Some(bytes)
+            }).collect()
+        });
+        let tts_bytes = if let (Some(mime), Some(parts)) = (mime, decoded_parts) {
+            let valid_total = parts.iter().try_fold(0usize, |sum, part| sum.checked_add(part.len()))
+                .is_some_and(|total| total <= 64 * 1024 * 1024);
+            if valid_total {
+                tauri::async_runtime::spawn_blocking(move || {
+                    sasayaki::encode_tts_audio_parts_to_opus(parts, mime)
+                }).await.ok().flatten()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // The chosen TTS source failed or was unavailable? Leave the mapped fields empty.
+        if let Some(bytes) = tts_bytes {
+            let data = base64(&bytes);
+            let filename = format!("hoshi_tts_{}.opus", sha1_hex(&bytes));
+            audio_media.push(
+                json!({ "data": data, "filename": filename, "fields": tts_target_fields }),
+            );
+        }
+    }
+
+    // Keep Manhhao's Sasayaki extraction path: it can produce the complete
+    // sentence and the exact matched cue independently for separate fields.
+    if !matches!(context.sentence_audio_source, SentenceAudioSource::Tts)
+        && (want_sentence || want_cue)
         && let (Some(book_id), Some(cue_id)) = (&context.book_id, &context.sasayaki_cue)
     {
         let app_clone = app.clone();

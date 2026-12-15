@@ -505,6 +505,7 @@
     { name: "{sasayaki-cue-body}", advanced: true },
     { name: "{sasayaki-cue-suffix}", advanced: true },
     { name: "{sasayaki-audio}" },
+    { name: "{tts-audio}" },
   ];
 
   const fallbackOptions = [

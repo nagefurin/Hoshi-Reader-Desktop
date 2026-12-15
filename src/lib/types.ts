@@ -208,7 +208,7 @@ export type PopupAnkiConfig = {
   cardFormatCount: number;
   validFormatFlags: boolean[];
   cardFormatIcons: string[];
-  sasayakiAudioFormats: boolean[];
+  ttsAudioFormats: boolean[];
   excludedDictionaries: string[];
   needsAudio: boolean;
   audioSources: AudioSource[];

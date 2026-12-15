@@ -781,7 +781,7 @@
         ? "tts"
         : "none";
     let ttsAudio: { parts: string[]; format: "mp3" | "wav" } | null = null;
-    if (sentenceAudioSource === "tts" && popupAnki?.sasayakiAudioFormats[slotIndex]) {
+    if (sentenceAudioSource === "tts" && popupAnki?.ttsAudioFormats[slotIndex]) {
       try {
         ttsAudio = await ttsControlApi?.synthesizeForAnki(popup.sentence, popup.chapterIndex) ?? null;
       } catch (error) {
