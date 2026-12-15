@@ -12,6 +12,7 @@ use sha1::{Digest, Sha1};
 use tauri::{AppHandle, Manager, State};
 
 use crate::dict;
+use crate::hachidori::Hachidori;
 use crate::library;
 use crate::local_audio;
 use crate::sasayaki;
@@ -114,6 +115,7 @@ pub struct AnkiConfig {
     pub disable_show_notes: bool,
     pub compact_glossaries: bool,
     pub card_formats: Vec<AnkiCardFormat>,
+    pub hachidori_card_formats: Vec<AnkiCardFormat>,
     pub available_decks: Vec<String>,
     pub available_note_types: Vec<NoteType>,
     pub selected_glossary_fallback: String,
@@ -125,6 +127,16 @@ pub struct AnkiConfig {
     pub audio_volume: f64,
     pub enable_local_audio: bool,
     pub local_audio_path: Option<String>,
+}
+
+impl AnkiConfig {
+    fn formats(&self, app: &AppHandle) -> &[AnkiCardFormat] {
+        if app.state::<Hachidori>().use_hachidori() {
+            &self.hachidori_card_formats
+        } else {
+            &self.card_formats
+        }
+    }
 }
 
 fn default_audio_volume() -> f64 {
@@ -178,9 +190,8 @@ fn first_field<'a>(config: &'a AnkiConfig, format: &AnkiCardFormat) -> Option<&'
     note_type(config, format).and_then(|n| n.fields.first())
 }
 
-fn valid_format_flags(config: &AnkiConfig) -> Vec<bool> {
-    config
-        .card_formats
+fn valid_format_flags(config: &AnkiConfig, formats: &[AnkiCardFormat]) -> Vec<bool> {
+    formats
         .iter()
         .map(|f| {
             first_field(config, f)
@@ -190,9 +201,8 @@ fn valid_format_flags(config: &AnkiConfig) -> Vec<bool> {
         .collect()
 }
 
-fn needs_audio(config: &AnkiConfig) -> bool {
-    config
-        .card_formats
+fn needs_audio(formats: &[AnkiCardFormat]) -> bool {
+    formats
         .iter()
         .any(|f| f.field_mappings.values().any(|v| v == "{audio}"))
 }
@@ -289,6 +299,10 @@ pub struct MiningContext {
     #[serde(default)]
     pub sasayaki_cue: Option<String>,
     #[serde(default)]
+    pub sasayaki_cue_text: Option<String>,
+    #[serde(default)]
+    pub sasayaki_cue_offset: Option<usize>,
+    #[serde(default)]
     pub sasayaki_audio_format: SasayakiAudioFormat,
     #[serde(default)]
     pub tts_audio_parts: Vec<String>,
@@ -358,6 +372,23 @@ fn cloze_parts(sentence: &str, matched: &str, offset: Option<i64>) -> (String, S
     }
 }
 
+fn cue_cloze_parts(
+    context: &MiningContext,
+    cue_text: Option<&str>,
+    matched: &str,
+) -> (String, String, String) {
+    match cue_text {
+        Some(sentence) => {
+            let offset = context
+                .sasayaki_cue_offset
+                .and_then(|i| sasayaki::RE_CHARACTER.find_iter(sentence).nth(i))
+                .map(|m| sentence[..m.start()].encode_utf16().count() as i64);
+            cloze_parts(sentence, matched, offset)
+        }
+        None => cloze_parts(&context.sentence, matched, context.cloze_offset),
+    }
+}
+
 fn utf16_to_byte(s: &str, utf16_offset: usize) -> Option<usize> {
     let mut units = 0;
     for (byte_idx, ch) in s.char_indices() {
@@ -397,6 +428,7 @@ fn handlebar_to_value(
     config: &AnkiConfig,
     handlebar: &str,
     context: &MiningContext,
+    sasayaki_cue: Option<&str>,
     content: &HashMap<String, String>,
     single_glossaries: &HashMap<String, String>,
 ) -> String {
@@ -430,7 +462,15 @@ fn handlebar_to_value(
         {
             String::new()
         } else {
-            handlebar_to_value(app, config, fallback, context, content, single_glossaries)
+            handlebar_to_value(
+                app,
+                config,
+                fallback,
+                context,
+                sasayaki_cue,
+                content,
+                single_glossaries,
+            )
         }
     };
 
@@ -506,6 +546,13 @@ fn handlebar_to_value(
         "{cloze-prefix}" => cloze_parts(&context.sentence, &get("matched"), context.cloze_offset).0,
         "{cloze-body}" => cloze_parts(&context.sentence, &get("matched"), context.cloze_offset).1,
         "{cloze-suffix}" => cloze_parts(&context.sentence, &get("matched"), context.cloze_offset).2,
+        "{sasayaki-cue}" => {
+            let (p, b, s) = cue_cloze_parts(context, sasayaki_cue, &get("matched"));
+            format!("{p}<b>{b}</b>{s}")
+        }
+        "{sasayaki-cue-prefix}" => cue_cloze_parts(context, sasayaki_cue, &get("matched")).0,
+        "{sasayaki-cue-body}" => cue_cloze_parts(context, sasayaki_cue, &get("matched")).1,
+        "{sasayaki-cue-suffix}" => cue_cloze_parts(context, sasayaki_cue, &get("matched")).2,
         "{popup-selection-text}" => {
             let selection = get("popupSelectionText");
             if selection.is_empty() {
@@ -548,18 +595,15 @@ pub struct PopupAnkiConfig {
 #[tauri::command(async)]
 pub fn anki_config(app: AppHandle) -> PopupAnkiConfig {
     let config = load_config(&app);
+    let formats = config.formats(&app);
     PopupAnkiConfig {
         use_anki_connect: true,
         duplicate_behavior: config.duplicate_behavior,
         disable_show_notes: config.disable_show_notes,
         compact_glossaries_anki: config.compact_glossaries,
-        card_format_count: if config.disabled {
-            0
-        } else {
-            config.card_formats.len()
-        },
-        valid_format_flags: valid_format_flags(&config),
-        card_format_icons: config.card_formats.iter().map(|f| f.icon.clone()).collect(),
+        card_format_count: if config.disabled { 0 } else { formats.len() },
+        valid_format_flags: valid_format_flags(&config, formats),
+        card_format_icons: formats.iter().map(|f| f.icon.clone()).collect(),
         sasayaki_audio_formats: config.card_formats.iter().map(|format| {
             format.field_mappings.values().any(|mapping| mapping == "{sasayaki-audio}")
         }).collect(),
@@ -568,7 +612,7 @@ pub fn anki_config(app: AppHandle) -> PopupAnkiConfig {
             .filter(|(_, c)| *c == dict::DictionaryCategory::Exclude)
             .map(|(title, _)| title)
             .collect(),
-        needs_audio: needs_audio(&config),
+        needs_audio: needs_audio(formats),
         audio_sources: config
             .audio_sources
             .iter()
@@ -673,19 +717,14 @@ fn field_template(note_type: &str) -> Option<Vec<(&'static str, &'static str)>> 
     }
 }
 
-fn autofill_field_mappings(config: &mut AnkiConfig, index: usize) {
-    let format = &mut config.card_formats[index];
+fn autofill_field_mappings(format: &mut AnkiCardFormat, note_types: &[NoteType]) {
     let Some(note_type_name) = format.selected_note_type.as_deref() else {
         return;
     };
     let Some(template) = field_template(note_type_name) else {
         return;
     };
-    let Some(note_type) = config
-        .available_note_types
-        .iter()
-        .find(|n| n.name == note_type_name)
-    else {
+    let Some(note_type) = note_types.iter().find(|n| n.name == note_type_name) else {
         return;
     };
     if note_type
@@ -705,9 +744,14 @@ fn autofill_field_mappings(config: &mut AnkiConfig, index: usize) {
     }
 }
 
-fn update_card_formats(config: &mut AnkiConfig) {
-    if config.card_formats.is_empty() {
-        config.card_formats.push(AnkiCardFormat {
+fn update_card_formats(config: &mut AnkiConfig, hachidori: bool) {
+    let formats = if hachidori {
+        &mut config.hachidori_card_formats
+    } else {
+        &mut config.card_formats
+    };
+    if formats.is_empty() {
+        formats.push(AnkiCardFormat {
             id: uuid::Uuid::new_v4().to_string(),
             name: "Default".to_string(),
             selected_deck: None,
@@ -725,31 +769,36 @@ fn update_card_formats(config: &mut AnkiConfig) {
         .or_else(|| config.available_decks.first())
         .cloned();
     let default_note_type = config.available_note_types.first().map(|n| n.name.clone());
-    for index in 0..config.card_formats.len() {
-        let deck_valid = config.card_formats[index]
+    for format in formats {
+        let deck_valid = format
             .selected_deck
             .as_ref()
             .is_some_and(|d| config.available_decks.contains(d));
         if !deck_valid {
-            config.card_formats[index].selected_deck = default_deck.clone();
+            format.selected_deck = default_deck.clone();
         }
-        let model_valid = config.card_formats[index]
+        let model_valid = format
             .selected_note_type
             .as_ref()
             .is_some_and(|m| config.available_note_types.iter().any(|n| &n.name == m));
         if !model_valid {
-            config.card_formats[index].selected_note_type = default_note_type.clone();
-            config.card_formats[index].field_mappings.clear();
+            format.selected_note_type = default_note_type.clone();
+            format.field_mappings.clear();
         }
-        autofill_field_mappings(config, index);
+        autofill_field_mappings(format, &config.available_note_types);
     }
 }
 
 #[tauri::command]
 pub fn anki_autofill_fields(app: AppHandle, format_id: String) -> AnkiConfig {
     let mut config = load_config(&app);
-    if let Some(index) = config.card_formats.iter().position(|f| f.id == format_id) {
-        autofill_field_mappings(&mut config, index);
+    let formats = if app.state::<Hachidori>().use_hachidori() {
+        &mut config.hachidori_card_formats
+    } else {
+        &mut config.card_formats
+    };
+    if let Some(format) = formats.iter_mut().find(|f| f.id == format_id) {
+        autofill_field_mappings(format, &config.available_note_types);
         save_config(&app, &config);
     }
     config
@@ -780,13 +829,13 @@ async fn fetch_decks_and_note_types(
 
 #[tauri::command]
 pub async fn anki_fetch(app: AppHandle, state: State<'_, AnkiState>) -> Result<AnkiConfig, String> {
-    let mut config = load_config(&app);
-    match fetch_decks_and_note_types(&config).await {
+    match fetch_decks_and_note_types(&load_config(&app)).await {
         Ok((decks, note_types)) => {
+            let mut config = load_config(&app);
             config.available_decks = decks;
             config.available_note_types = note_types;
             state.reachable.store(true, Ordering::Relaxed);
-            update_card_formats(&mut config);
+            update_card_formats(&mut config, app.state::<Hachidori>().use_hachidori());
             save_config(&app, &config);
             Ok(config)
         }
@@ -803,11 +852,12 @@ pub async fn anki_check_duplicates(
     fields: HashMap<String, String>,
 ) -> Result<Vec<bool>, String> {
     let config = load_config(&app);
-    let mut results = vec![false; config.card_formats.len()];
+    let formats = config.formats(&app);
+    let mut results = vec![false; formats.len()];
 
     let mut notes: Vec<Value> = Vec::new();
     let mut indices: Vec<usize> = Vec::new();
-    for (i, format) in config.card_formats.iter().enumerate() {
+    for (i, format) in formats.iter().enumerate() {
         let (Some(deck), Some(model), Some(first)) = (
             format.selected_deck.clone(),
             format.selected_note_type.clone(),
@@ -872,7 +922,7 @@ pub async fn anki_mine(
     slot_index: usize,
 ) -> bool {
     let config = load_config(&app);
-    let Some(format) = config.card_formats.get(slot_index) else {
+    let Some(format) = config.formats(&app).get(slot_index) else {
         return false;
     };
     let (Some(deck), Some(model)) = (
@@ -881,12 +931,18 @@ pub async fn anki_mine(
     ) else {
         return false;
     };
+    let sasayaki_cue = context
+        .sasayaki_cue_text
+        .as_deref()
+        .map(|text| library::strip(text).trim().to_owned())
+        .filter(|text| !text.is_empty());
 
     let single_glossaries = parse_single_glossaries(&content);
 
     let mut fields: HashMap<String, String> = HashMap::new();
     let mut audio_fields: Vec<String> = Vec::new();
     let mut sasayaki_audio_fields: Vec<String> = Vec::new();
+    let mut sasayaki_cue_audio_fields: Vec<String> = Vec::new();
     let mut picture_fields: Vec<String> = Vec::new();
     for (field, mapping) in &format.field_mappings {
         if mapping == "{audio}" {
@@ -896,6 +952,11 @@ pub async fn anki_mine(
         }
         if mapping == "{sasayaki-audio}" {
             sasayaki_audio_fields.push(field.clone());
+            fields.insert(field.clone(), String::new());
+            continue;
+        }
+        if mapping == "{sasayaki-cue-audio}" {
+            sasayaki_cue_audio_fields.push(field.clone());
             fields.insert(field.clone(), String::new());
             continue;
         }
@@ -911,6 +972,7 @@ pub async fn anki_mine(
                     &config,
                     &caps[0],
                     &context,
+                    sasayaki_cue.as_deref(),
                     &content,
                     &single_glossaries,
                 )
@@ -952,73 +1014,45 @@ pub async fn anki_mine(
         }
     }
 
-    if !sasayaki_audio_fields.is_empty() {
-        match context.sentence_audio_source {
-            SentenceAudioSource::Tts => {
-                let mime = match context.tts_audio_format.as_deref() {
-                    Some("mp3") => Some("audio/mpeg"),
-                    Some("wav") => Some("audio/wav"),
-                    _ => None,
-                };
-                let decoded_parts: Option<Vec<Vec<u8>>> = mime.and_then(|_| {
-                    context.tts_audio_parts.iter().map(|encoded| {
-                        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
-                        if bytes.is_empty() || bytes.len() > 16 * 1024 * 1024 {
-                            return None;
-                        }
-                        Some(bytes)
-                    }).collect()
-                });
-                let tts_bytes = if let (Some(mime), Some(parts)) = (mime, decoded_parts) {
-                    let valid_total = parts.iter().try_fold(0usize, |sum, part| sum.checked_add(part.len()))
-                        .is_some_and(|total| total <= 64 * 1024 * 1024);
-                    if valid_total {
-                        tauri::async_runtime::spawn_blocking(move || {
-                            sasayaki::encode_tts_audio_parts_to_opus(parts, mime)
-                        }).await.ok().flatten()
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                // TTS is the selected source. If it cannot export audio, leave the field empty.
-                if let Some(bytes) = tts_bytes {
-                    let data = base64(&bytes);
-                    let filename = format!("hoshi_tts_{}.opus", sha1_hex(&bytes));
-                    audio_media.push(
-                        json!({ "data": data, "filename": filename, "fields": sasayaki_audio_fields.clone() }),
-                    );
-                }
-            }
-            SentenceAudioSource::Sasayaki => {
-                if let (Some(book_id), Some(cue_id)) = (&context.book_id, &context.sasayaki_cue) {
-                    let app_clone = app.clone();
-                    let book_id = book_id.clone();
-                    let cue_id = cue_id.clone();
-                    let sentence = context.sentence.clone();
-                    let format = context.sasayaki_audio_format;
-                    let bytes = tauri::async_runtime::spawn_blocking(move || {
-                        sasayaki::cue_sentence_audio(&app_clone, &book_id, &cue_id, &sentence, format)
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    if let Some(bytes) = bytes {
-                        let data = base64(&bytes);
-                        let extension = match format {
-                            SasayakiAudioFormat::Mp3 => "mp3",
-                            SasayakiAudioFormat::Opus => "ogg",
-                        };
-                        let filename = format!("hoshi_sasayaki_{}.{extension}", sha1_hex(&bytes));
-                        audio_media.push(
-                            json!({ "data": data, "filename": filename, "fields": sasayaki_audio_fields.clone() }),
-                        );
-                    }
-                }
-            }
-            SentenceAudioSource::None => {}
+    if sasayaki_cue.is_none() {
+        sasayaki_audio_fields.append(&mut sasayaki_cue_audio_fields);
+    }
+    let want_sentence = !sasayaki_audio_fields.is_empty();
+    let want_cue = !sasayaki_cue_audio_fields.is_empty();
+    if (want_sentence || want_cue)
+        && let (Some(book_id), Some(cue_id)) = (&context.book_id, &context.sasayaki_cue)
+    {
+        let app_clone = app.clone();
+        let book_id = book_id.clone();
+        let cue_id = cue_id.clone();
+        let sentence = context.sentence.clone();
+        let audio_format = context.sasayaki_audio_format;
+        let (sentence_audio, cue_audio) = tauri::async_runtime::spawn_blocking(move || {
+            sasayaki::cue_sentence_audio(
+                &app_clone,
+                &book_id,
+                &cue_id,
+                want_sentence.then_some(sentence.as_str()),
+                audio_format,
+                want_cue,
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+        for (audio_fields, bytes) in [
+            (sasayaki_audio_fields, sentence_audio),
+            (sasayaki_cue_audio_fields, cue_audio),
+        ] {
+            let Some(bytes) = bytes else { continue };
+            let data = base64(&bytes);
+            let extension = match audio_format {
+                SasayakiAudioFormat::Mp3 => "mp3",
+                SasayakiAudioFormat::Opus => "ogg",
+            };
+            let filename = format!("hoshi_sasayaki_{}.{extension}", sha1_hex(&bytes));
+            audio_media.push(json!({ "data": data, "filename": filename, "fields": audio_fields }));
         }
     }
 
@@ -1116,6 +1150,7 @@ pub async fn anki_mine(
                 &config,
                 &caps[0],
                 &context,
+                sasayaki_cue.as_deref(),
                 &content,
                 &single_glossaries,
             )
@@ -1149,7 +1184,7 @@ pub async fn anki_mine(
 #[tauri::command]
 pub async fn anki_show_notes(app: AppHandle, fields: HashMap<String, String>, slot_index: usize) {
     let config = load_config(&app);
-    let Some(format) = config.card_formats.get(slot_index) else {
+    let Some(format) = config.formats(&app).get(slot_index) else {
         return;
     };
     let (Some(deck), Some(model), Some(first)) = (

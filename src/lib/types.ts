@@ -98,6 +98,7 @@ export type SasayakiMatch = {
   chapterIndex: number;
   start: number;
   length: number;
+  times?: (number | null)[];
 };
 
 export type SasayakiImage = {
@@ -251,6 +252,7 @@ export type AnkiSettings = {
   disableShowNotes: boolean;
   compactGlossaries: boolean;
   cardFormats: AnkiCardFormat[];
+  hachidoriCardFormats: AnkiCardFormat[];
   availableDecks: string[];
   availableNoteTypes: AnkiNoteType[];
   selectedGlossaryFallback: string;

@@ -3,12 +3,9 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use tauri::{AppHandle, Emitter};
-use unicode_normalization::UnicodeNormalization;
+use tauri::Emitter;
 
 use crate::library::{self, BookMetadata};
-use crate::statistics;
 use crate::sync::client::{self, Meter};
 use crate::sync::gdrive::handler as drive;
 use crate::sync::gdrive::{files, state};
@@ -358,7 +355,6 @@ pub fn enabled() -> bool {
 }
 
 pub fn init() {
-    migrate_legacy_cache(app());
     shared().cache = std::fs::read(cache_url())
         .ok()
         .and_then(|data| sync_format::decode(&data).ok())
@@ -706,65 +702,12 @@ pub(super) fn book_folder() -> String {
     shared().cache.book_folder.clone()
 }
 
-fn remove_placeholders() -> SyncResult<()> {
-    for book in library::load_all_books(app()) {
-        if book.epub.is_some() || store().is_epub_removed(&book.folder) {
-            continue;
-        }
-        let root = SyncStorage::book_directory(&book.folder, false);
-        if statistics::load(&root)
-            .values()
-            .any(|change| change.value.is_some())
-        {
-            statistics::archive(app(), &book)?;
-        } else {
-            let key: String = book.folder.nfc().collect();
-            store().state.books.remove(&key);
-        }
-        library::delete(&root)?;
-    }
-
-    storage::post_books_changed();
-    Ok(())
-}
-
 fn cache_url() -> std::path::PathBuf {
-    library::app_dir(app()).join("nagefurin-drive-sync.json")
-}
-
-// Move the cache from the former portable data directory on first launch.
-// Never overwrite a cache that already exists in the shared Hoshi Reader directory.
-pub(crate) fn migrate_legacy_cache(app: &AppHandle) {
-    let destination = library::app_dir(app).join("nagefurin-drive-sync.json");
-    if destination.exists() {
-        return;
-    }
-
-    let Ok(executable) = std::env::current_exe() else {
-        return;
-    };
-    let Some(parent) = executable.parent() else {
-        return;
-    };
-    let legacy = parent.join("Hoshi-Reader-Fork-data").join("drive-sync.json");
-    let Ok(data) = std::fs::read(&legacy) else {
-        return;
-    };
-    if sync_format::decode::<GoogleDriveSyncCache>(&data).is_err() {
-        return;
-    }
-
-    if let Some(directory) = destination.parent()
-        && std::fs::create_dir_all(directory).is_err()
-    {
-        return;
-    }
-    if storage::write_atomic(&destination, &data).is_ok() {
-        std::fs::remove_file(legacy).ok();
-    }
+    library::app_dir(app()).join("drive-sync.json")
 }
 
 pub(super) fn save_cache() -> SyncResult<()> {
-    let data = sync_format::encode(&shared().cache)?;
-    storage::write_atomic(&cache_url(), &data)
+    let manager = shared();
+    let cache = manager.cache.clone();
+    storage::queue_write(cache_url(), move || sync_format::encode(&cache))
 }

@@ -980,9 +980,8 @@ function renderStructuredContent(parent, node, language = null, dictName = null,
             } else {
                 const i = node.href.indexOf('?');
                 const query = i < 0 ? null : new URLSearchParams(node.href.slice(i + 1)).get('query');
-                const count = query ? await webkit.messageHandlers.lookupRedirect.postMessage(query) : 0;
-                if (count > 0) {
-                    redirect(count);
+                if (query) {
+                    lookupRedirect(query);
                 }
             }
         };
@@ -1622,12 +1621,44 @@ async function mineEntryAtIndex(entryIndex, slotIndex) {
     if (generation === renderGeneration) { await checkDuplicates(entryIndex); }
 }
 
+let navigationIndex = null;
+
+function focusEntry() {
+    const container = document.getElementById('entries-container');
+    const entry = container.querySelector(`.entry[data-entry-index="${navigationIndex}"]`);
+    if (!entry) return;
+    const top = entry.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
+    container.scrollTo({ top: navigationIndex === 0 ? 0 : top, behavior: 'smooth' });
+}
+
+function moveEntry(direction) {
+    if (!window.entryCount || document.querySelector('.overlay')?.style.display === 'block') return;
+    const container = document.getElementById('entries-container');
+    let index = navigationIndex;
+    if (index === null) {
+        const top = container.getBoundingClientRect().top;
+        const entries = container.querySelectorAll('.entry[data-entry-index]');
+        const first = Array.from(entries).find(entry => entry.getBoundingClientRect().bottom > top + 1);
+        index = Number(first?.dataset.entryIndex ?? 0);
+    }
+    const target = Math.max(0, Math.min(window.entryCount - 1, index + direction));
+    if (target === navigationIndex) return;
+    navigationIndex = target;
+    focusEntry();
+}
+
+document.addEventListener('pointerdown', () => navigationIndex = null);
+
 let hoveredEntry = null;
 document.addEventListener('mouseover', e => {
     hoveredEntry = e.target.closest?.('.entry') ?? hoveredEntry;
 });
 
 function runEntryAction(action, slotIndex) {
+    if (action === 'previous' || action === 'next') {
+        moveEntry(action === 'previous' ? -1 : 1);
+        return;
+    }
     const entryIndex = hoveredEntry?.isConnected ? Number(hoveredEntry.dataset.entryIndex) : 0;
     if (action === 'audio') { playEntryAudio(entryIndex); return; }
     const slot = getButtonSlot('mine', entryIndex, slotIndex);
@@ -1720,10 +1751,14 @@ function createGlossarySection(dictName, contents, isFirst, entryIdx) {
         longPressed = false;
         timer = setTimeout(toggleSelection, 400);
     });
-    const cancel = () => { clearTimeout(timer); };
-    summary.addEventListener('pointerup', cancel);
-    summary.addEventListener('pointercancel', cancel);
-    summary.addEventListener('click', (e) => { if (longPressed) e.preventDefault(); });
+    summary.addEventListener('pointerup', () => {
+        clearTimeout(timer);
+        if (!longPressed) {
+            details.open = !details.open;
+        }
+    });
+    summary.addEventListener('pointercancel', () => { clearTimeout(timer); });
+    summary.addEventListener('click', (e) => e.preventDefault());
     details.appendChild(summary);
     
     const dictWrapper = document.createElement('div');
@@ -1795,10 +1830,21 @@ function createGlossarySection(dictName, contents, isFirst, entryIdx) {
 const backStack = [];
 const forwardStack = [];
 
-function redirect(count, scrollTop = 0) {
+async function lookupRedirect(query, scrollTop = 0) {
+    let resume;
+    renderPause = new Promise(r => resume = r);
+    const { count, entries } = await webkit.messageHandlers.lookupRedirect.postMessage(query);
+    resume();
+    if (count) {
+        redirect(count, scrollTop, entries);
+    }
+    return entries[0];
+}
+
+function redirect(count, scrollTop = 0, entries) {
     backStack.push(snapshot());
     forwardStack.length = 0;
-    window.lookupEntries = undefined;
+    window.lookupEntries = entries;
     window.entryCount = count;
     audioUrls = {};
     audioLists = {};
@@ -1863,6 +1909,7 @@ function buildKanjiEntry(data) {
 function redirectKanji(data) {
     backStack.push(snapshot());
     forwardStack.length = 0;
+    navigationIndex = null;
     window.lookupEntries = undefined;
     window.entryCount = 0;
     audioUrls = {};
@@ -1887,6 +1934,7 @@ function snapshot() {
     return {
         nodes: [...container.childNodes],
         scrollTop: container.scrollTop,
+        navigationIndex,
         lookupEntries: window.lookupEntries,
         entryCount: window.entryCount,
     };
@@ -1894,6 +1942,7 @@ function snapshot() {
 
 function restore(s) {
     const container = document.getElementById('entries-container');
+    navigationIndex = s.navigationIndex;
     container.replaceChildren(...s.nodes);
     window.lookupEntries = s.lookupEntries;
     window.entryCount = s.entryCount;
@@ -1970,7 +2019,10 @@ window.addEventListener('resize', () => {
 document.addEventListener('toggle', () => requestAnimationFrame(reportButtonRects), true);
 
 let renderGeneration = 0;
+let renderPause = null;
+
 window.renderPopup = function() {
+    navigationIndex = null;
     const container = document.getElementById('entries-container');
     const generation = ++renderGeneration;
     parent.postMessage({ hoshi: 'dupecheck-reset' }, '*');
@@ -1981,6 +2033,7 @@ window.renderPopup = function() {
     (async () => {
         let frameStart = performance.now();
         for (let idx = 0; idx < window.entryCount; idx++) {
+            await renderPause;
             if (generation !== renderGeneration) {
                 return;
             }
@@ -2037,6 +2090,10 @@ window.renderPopup = function() {
             const dictNames = Object.keys(grouped);
             glossarySections.classList.toggle('single-section', dictNames.length === 1);
             for (let dictIdx = 0; dictIdx < dictNames.length; dictIdx++) {
+                await renderPause;
+                if (generation !== renderGeneration) {
+                    return;
+                }
                 glossarySections.appendChild(createGlossarySection(dictNames[dictIdx], grouped[dictNames[dictIdx]], dictIdx === 0, idx));
                 if (performance.now() - frameStart > 8) {
                     scheduleMasonry();
@@ -2048,6 +2105,11 @@ window.renderPopup = function() {
                 }
             }
             observeMasonry(glossarySections);
+            if (navigationIndex === idx) {
+                requestAnimationFrame(() => {
+                    if (generation === renderGeneration && navigationIndex === idx) focusEntry();
+                });
+            }
         }
 
         container.querySelectorAll('.glossary-content ruby').forEach(ruby => {

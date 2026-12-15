@@ -59,11 +59,13 @@
   import { SasayakiPlayer } from "./sasayakiPlayer.svelte";
   import MatchDialog from "./MatchDialog.svelte";
   import { dictConfig, frequencySortDictionary } from "./dictConfig.svelte";
-  import { hotkeyConfig, normalizeHotkey, readerHotkeys } from "./hotkeyConfig.svelte";
+  import { hotkeyConfig, keyboardHotkey, readerHotkeys } from "./hotkeyConfig.svelte";
   import { statsConfig } from "./statsConfig.svelte";
   import { syncConfig } from "./syncConfig.svelte";
   import { StatsTracker } from "./statsTracker.svelte";
-  import { readingSpeed } from "./statsModel.svelte";
+  import { formatNumber, readingSpeed } from "./statsModel.svelte";
+  import { setPresence } from "./discordPresence";
+  import { discordConfig } from "./discordConfig.svelte";
   import { calculatePopupLayout, type PopupPlacement } from "./popupLayout";
   import { cursorExitHider } from "./popupHover";
   import type {
@@ -285,7 +287,7 @@
       `&cs=${readerConfig.characterSpacing}&ps=${readerConfig.paragraphSpacing}` +
       `&fm=${readerConfig.furiganaMode}&bi=${readerConfig.blurImages ? 1 : 0}` +
       `&pm=${readerConfig.paragraphMode ? 1 : 0}&spp=${readerConfig.maxSentencesPerPage}&sd=${readerConfig.splitDialogue ? 1 : 0}&ct=${readerConfig.paragraphCenterText ? 1 : 0}` +
-      `&font=${encodeURIComponent(readerConfig.selectedFont)}` +
+      `&font=${encodeURIComponent(readerConfig.selectedFont)}&fw=${readerConfig.fontWeights[readerConfig.selectedFont] ?? ""}` +
       `&ffile=${encodeURIComponent(readerConfig.selectedFontFile)}&sp=${spread ? spreadGap : 0}`
     );
   }
@@ -562,6 +564,7 @@
     anchor: SelectionRect | null;
     anchorVertical: boolean;
     sasayakiCue: SasayakiMatch | null;
+    sasayakiCueOffset: number | null;
     sentence: string;
     clozeOffset: number | null;
     chapterIndex: number;
@@ -701,6 +704,7 @@
         anchor,
         anchorVertical,
         sasayakiCue: cue,
+        sasayakiCueOffset: cue && normalizedOffset !== null ? normalizedOffset - cue.start : null,
         sentence,
         clozeOffset: offset,
         chapterIndex,
@@ -746,6 +750,7 @@
         anchor: screenRect,
         anchorVertical: false,
         sasayakiCue: null,
+        sasayakiCueOffset: null,
         sentence: sentence ?? popups[index].sentence,
         clozeOffset: sentence !== null ? offset : popups[index].clozeOffset,
         chapterIndex: popups[index].chapterIndex,
@@ -792,6 +797,8 @@
         bookId: id,
         sentenceAudioSource,
         sasayakiCue: sentenceAudioSource === "sasayaki" ? popup.sasayakiCue?.id ?? null : null,
+        sasayakiCueText: popup.sasayakiCue?.text ?? null,
+        sasayakiCueOffset: popup.sasayakiCueOffset,
         sasayakiAudioFormat: sasayakiConfig.sasayakiAudioFormat,
         ttsAudioParts: ttsAudio?.parts ?? [],
         ttsAudioFormat: ttsAudio?.format ?? null,
@@ -1115,6 +1122,30 @@
     untrack(() => {
       if (active) stats.resume();
       else stats.pause(idle ? lastActivity : undefined);
+    });
+  });
+
+  $effect(() => {
+    const listening = discordConfig.showPlaybackProgress && !!sasayaki?.isPlaying;
+    const info: string[] = [];
+    if (stats.isTracking) {
+      if (discordConfig.showCharacters) info.push(`${formatNumber(stats.currentSession.charactersRead)}文字`);
+      if (discordConfig.showReadingSpeed) info.push(`${formatNumber(readingSpeed(stats.currentSession))}/時`);
+    }
+    const now = Date.now() / 1000;
+    const playback = listening && {
+      startedAt: Math.round(now - sasayaki!.currentTime / sasayaki!.rate),
+      endsAt: sasayaki!.duration
+        ? Math.round(now + (sasayaki!.duration - sasayaki!.currentTime) / sasayaki!.rate)
+        : undefined,
+    };
+    setPresence({
+      details: listening
+        ? discordConfig.showTitle ? title : "Audiobook"
+        : discordConfig.showTitle ? `Reading ${title}` : "Reading",
+      state: info.join(" · ") || undefined,
+      listening,
+      ...playback,
     });
   });
 
@@ -1645,7 +1676,12 @@
       postTurn(dir);
       return;
     }
-    if (repeat || !readerShortcutKeys.includes(key)) return;
+    if (!readerShortcutKeys.includes(key)) return;
+    if (key === hotkeyConfig.previousEntry || key === hotkeyConfig.nextEntry) {
+      popupViews[popups.length - 1]?.entryAction(key === hotkeyConfig.previousEntry ? "previous" : "next");
+      return;
+    }
+    if (repeat) return;
     if (key === "F11") toggleFullscreen();
     else if (key === hotkeyConfig.toggleTracking) toggleTracking();
     else if (key === hotkeyConfig.manualBookmark) postToFrame({ hoshi: "bookmark-mode" });
@@ -1920,8 +1956,8 @@
       }
       return;
     }
-    if (!e.defaultPrevented && !e.isComposing && !e.ctrlKey && !e.altKey && !e.metaKey && !document.querySelector("dialog[open]")) {
-      const key = normalizeHotkey(e.key);
+    if (!e.defaultPrevented && !e.isComposing && !document.querySelector("dialog[open]")) {
+      const key = keyboardHotkey(e, frameHotkeys);
       const control = (e.target as HTMLElement).closest("button, a, [role='button'], summary");
       const page = pageDirection(key) && !(e.target as HTMLElement).closest("aside");
       if ((page || readerShortcutKeys.includes(key)) && !(control && [" ", "Enter", "Tab"].includes(e.key))) {

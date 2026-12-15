@@ -7,7 +7,9 @@
     ["syncing", "Syncing"],
     ["input", "Input"],
     ["sasayaki", "Sasayaki"],
+    ["presence", "Discord"],
     ["tts", "Tts"],
+    ["presence", "Discord"],
     ["backup", "Backup"],
     ["about", "About"],
   ] as const;
@@ -59,15 +61,16 @@
   import {
     hotkeyConfig,
     hotkeyLabel,
+    keyboardHotkey,
     mouseButtonTokens,
     clickLookupTokens,
     normalizeHotkey,
     readerHotkeys,
     saveHotkeyConfig,
-    type HotkeyConfig,
   } from "./hotkeyConfig.svelte";
   import { Sortable } from "./sortable.svelte";
   import { sasayakiConfig, saveSasayakiConfig } from "./sasayakiConfig.svelte";
+  import { discordConfig, saveDiscordConfig } from "./discordConfig.svelte";
   import { ttsConfig, saveTtsConfig } from "./ttsConfig.svelte";
   import { attachPrompt, configureSync, syncConfig, saveSyncConfig, syncProviders, syncNow } from "./syncConfig.svelte";
   import Appearance from "./Appearance.svelte";
@@ -228,10 +231,11 @@
     await refreshSyncStatus();
   }
 
-  let bindingKey = $state<Exclude<keyof HotkeyConfig, "clickLookup" | "hidePopupOnCursorExit" | "hidePopupOnCursorExitDelay" | "disableReaderWheel" | "reversePageVertical" | "scanDelay" | "pageClickZone"> | null>(null);
+  type BindingKey = "scanModifier" | "entryScrollModifier" | (typeof readerHotkeys)[number]["key"];
+  let bindingKey = $state<BindingKey | null>(null);
   let bindingError = $state("");
 
-  function startBinding(key: Exclude<keyof HotkeyConfig, "clickLookup" | "hidePopupOnCursorExit" | "hidePopupOnCursorExitDelay" | "disableReaderWheel" | "reversePageVertical" | "scanDelay" | "pageClickZone">, button: HTMLButtonElement) {
+  function startBinding(key: BindingKey, button: HTMLButtonElement) {
     button.focus();
     bindingKey = key;
     bindingError = "";
@@ -242,16 +246,31 @@
     e.preventDefault();
     e.stopPropagation();
     if (e.repeat || e.isComposing) return;
-    if (bindingKey !== "scanModifier" && (e.ctrlKey || e.altKey || e.metaKey || ["Shift", "Control", "Alt", "Meta"].includes(e.key))) {
+    const navigation = bindingKey === "previousEntry" || bindingKey === "nextEntry";
+    const modifier = ["Shift", "Control", "Alt", "Meta"].includes(e.key);
+    if (navigation && modifier) return;
+    if (bindingKey === "entryScrollModifier" && !modifier && e.key !== "Escape") {
+      bindingError = "Press a modifier key.";
+      return;
+    }
+    if (!navigation && bindingKey !== "scanModifier" && bindingKey !== "entryScrollModifier" && (e.ctrlKey || e.altKey || e.metaKey || modifier)) {
       bindingError = "Modifier keys are not allowed for this action.";
       return;
     }
-    const key = e.key === "Escape" ? "" : normalizeHotkey(e.key);
+    const key = e.key === "Escape" ? "" : navigation ? keyboardHotkey(e) : normalizeHotkey(e.key);
+    if (navigation && (e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "f") {
+      bindingError = "Reserved for search.";
+      return;
+    }
     if (key === "F11") {
       bindingError = "Reserved for fullscreen.";
       return;
     }
-    const conflict = [{ key: "scanModifier" as const, label: "Scan Modifier" }, ...readerHotkeys]
+    const conflict = [
+      { key: "scanModifier" as const, label: "Scan Modifier" },
+      { key: "entryScrollModifier" as const, label: "Entry Scroll Modifier" },
+      ...readerHotkeys,
+    ]
       .find((binding) => key && binding.key !== bindingKey && hotkeyConfig[binding.key] === key);
     if (conflict) {
       bindingError = `Already used by ${conflict.label}.`;
@@ -264,7 +283,7 @@
   }
 
   function onBindMouse(e: MouseEvent) {
-    if (!bindingKey || e.button === 0) return;
+    if (!bindingKey || bindingKey === "entryScrollModifier" || e.button === 0) return;
     const key = mouseButtonTokens[e.button];
     if (!key) return;
     e.preventDefault();
@@ -396,9 +415,10 @@
     connectingHachidori = false;
   }
 
-  function changeUseHachidori() {
+  async function changeUseHachidori() {
     saveDictConfig();
-    setHachidori();
+    await setHachidori();
+    if (ankiReachable) await refreshAnkiData();
   }
 
   async function connectHachidori() {
@@ -479,6 +499,11 @@
     { name: "{pitch-accent-graphs-first}", advanced: true },
     { name: "{document-title}" },
     { name: "{book-cover}" },
+    { name: "{sasayaki-cue}" },
+    { name: "{sasayaki-cue-audio}" },
+    { name: "{sasayaki-cue-prefix}", advanced: true },
+    { name: "{sasayaki-cue-body}", advanced: true },
+    { name: "{sasayaki-cue-suffix}", advanced: true },
     { name: "{sasayaki-audio}" },
   ];
 
@@ -659,8 +684,11 @@
   }
 
   let selectedFormatId = $state<string | null>(null);
+  const cardFormats = $derived(
+    (dictConfig.useHachidori ? anki?.hachidoriCardFormats : anki?.cardFormats) ?? [],
+  );
   const activeFormat = $derived(
-    anki?.cardFormats.find((f) => f.id === selectedFormatId) ?? anki?.cardFormats[0] ?? null,
+    cardFormats.find((f) => f.id === selectedFormatId) ?? cardFormats[0] ?? null,
   );
 
   const duplicateBehaviorLabels = {
@@ -687,9 +715,9 @@
   async function addCardFormat() {
     if (!anki) return;
     const id = crypto.randomUUID();
-    anki.cardFormats.push({
+    cardFormats.push({
       id,
-      name: `Format ${anki.cardFormats.length + 1}`,
+      name: `Format ${cardFormats.length + 1}`,
       selectedDeck:
         anki.availableDecks.find((d) => d.toLowerCase() !== "default") ??
         anki.availableDecks[0] ??
@@ -708,7 +736,9 @@
     if (!anki) return;
     const name = format.name ? `"${format.name}"` : "this card format";
     if (!(await ask(`Delete ${name}?`, { kind: "warning", okLabel: "Delete", cancelLabel: "Cancel" }))) return;
-    anki.cardFormats = anki.cardFormats.filter((f) => f.id !== format.id);
+    const index = cardFormats.findIndex((f) => f.id === format.id);
+    if (index < 0) return;
+    cardFormats.splice(index, 1);
     if (selectedFormatId === format.id) selectedFormatId = null;
     saveAnki();
   }
@@ -756,7 +786,11 @@
   async function setDictionaryCategory(dict: DictionaryInfo, category: DictionaryCategory) {
     if (dict.category === category) return;
     dict.category = category;
-    await invoke("set_dictionary_category", { fileName: dict.fileName, category });
+    await invoke("set_dictionary_category", {
+      fileName: dict.fileName,
+      title: dict.title,
+      category,
+    });
   }
 
   let collapsedDialog = $state<HTMLDialogElement | null>(null);
@@ -1194,13 +1228,29 @@
           {/if}
         </SettingsSection>
 
-        <SettingsSection title="Search Text">
+        <SettingsSection title="Dictionary Search">
           <SettingStepper
-            label="Text Size"
+            label="Search Text Font Size"
             bind:value={dictConfig.searchTextSize}
             min={12}
             max={48}
             onchange={saveDictConfig}
+          />
+          <SettingToggle
+            label="Automatically Switch to Japanese IME"
+            bind:checked={dictConfig.autoSwitchJapaneseIME}
+            onchange={() => {
+              if (dictConfig.autoSwitchJapaneseIME) dictConfig.convertRomajiToKana = false;
+              saveDictConfig();
+            }}
+          />
+          <SettingToggle
+            label="Convert Romaji to Kana"
+            bind:checked={dictConfig.convertRomajiToKana}
+            onchange={() => {
+              if (dictConfig.convertRomajiToKana) dictConfig.autoSwitchJapaneseIME = false;
+              saveDictConfig();
+            }}
           />
         </SettingsSection>
 
@@ -1545,6 +1595,45 @@
         {#if sasayakiConfig.enableSasayaki}
           <SasayakiSettings />
         {/if}
+      {:else if tab === "presence"}
+        <SettingsSection title="Rich Presence">
+          <SettingToggle
+            label="Enable"
+            bind:checked={discordConfig.richPresence}
+            onchange={saveDiscordConfig}
+          />
+        </SettingsSection>
+
+        {#if discordConfig.richPresence}
+          <SettingsSection title="Display">
+            <SettingToggle
+              label="Show Book Title"
+              bind:checked={discordConfig.showTitle}
+              onchange={saveDiscordConfig}
+            />
+          </SettingsSection>
+
+          <SettingsSection title="Statistics">
+            <SettingToggle
+              label="Show Characters Read"
+              bind:checked={discordConfig.showCharacters}
+              onchange={saveDiscordConfig}
+            />
+            <SettingToggle
+              label="Show Reading Speed"
+              bind:checked={discordConfig.showReadingSpeed}
+              onchange={saveDiscordConfig}
+            />
+          </SettingsSection>
+
+          <SettingsSection title="Sasayaki">
+            <SettingToggle
+              label="Show Playback Progress"
+              bind:checked={discordConfig.showPlaybackProgress}
+              onchange={saveDiscordConfig}
+            />
+          </SettingsSection>
+        {/if}
       {:else if tab === "backup"}
         {#each ["Books", "Dictionaries"] as const as folder (folder)}
           <SettingsSection title={folder}>
@@ -1649,6 +1738,17 @@
                   {bindingKey === binding.key ? "…" : hotkeyLabel(hotkeyConfig[binding.key])}
                 </button>
               </SettingRow>
+              {#if binding.key === "nextEntry"}
+                <SettingRow label="Entry Scroll Modifier">
+                  <button
+                    class="btn btn-sm min-w-24 {bindingKey === 'entryScrollModifier' ? 'btn-active' : ''}"
+                    onclick={(e) => startBinding("entryScrollModifier", e.currentTarget)}
+                    onblur={() => (bindingKey = null)}
+                  >
+                    {bindingKey === "entryScrollModifier" ? "…" : hotkeyLabel(hotkeyConfig.entryScrollModifier)}
+                  </button>
+                </SettingRow>
+              {/if}
             {/each}
             {#if section === "Reader"}
               <SettingSlider
@@ -1744,7 +1844,7 @@
                   <button
                     class="btn btn-outline btn-sm"
                     onclick={addCardFormat}
-                    disabled={anki.cardFormats.length >= maxFormats}
+                    disabled={cardFormats.length >= maxFormats}
                   >
                     <Plus class="size-4" />
                     Add Format
@@ -1752,7 +1852,7 @@
                 </div>
 
                 <div class="tabs tabs-border">
-                  {#each anki.cardFormats as format (format.id)}
+                  {#each cardFormats as format (format.id)}
                     <button
                       class="tab {activeFormat?.id === format.id ? 'tab-active text-primary' : ''}"
                       onclick={() => (selectedFormatId = format.id)}
@@ -1775,7 +1875,7 @@
                     <button
                       class="btn btn-ghost btn-square text-base-content/60 hover:text-error"
                       onclick={() => deleteCardFormat(format)}
-                      disabled={anki.cardFormats.length <= 1}
+                      disabled={cardFormats.length <= 1}
                     >
                       <Trash2 class="size-4" />
                     </button>
@@ -2099,7 +2199,7 @@
     <div class="modal-box">
       <h3 class="mb-4 text-base font-semibold">Categorize Dictionaries</h3>
       <ul class="list rounded-box border border-base-300">
-        {#each dictionaries.term as dict (dict.fileName)}
+        {#each shownDictionaries.term as dict (dict.fileName)}
           <li class="list-row">
             <span class="list-col-grow truncate text-sm text-base-content/60">{dict.title}</span>
             <div class="list-col-wrap join w-full">

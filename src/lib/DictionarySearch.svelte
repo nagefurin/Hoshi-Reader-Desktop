@@ -4,7 +4,8 @@
   import Popup from "./Popup.svelte";
   import PageHeader from "./PageHeader.svelte";
   import { dictConfig, frequencySortDictionary, saveDictConfig } from "./dictConfig.svelte";
-  import { hotkeyConfig, normalizeHotkey } from "./hotkeyConfig.svelte";
+  import { hotkeyConfig, keyboardHotkey, readerHotkeys } from "./hotkeyConfig.svelte";
+  import { convertToKana, convertToKanaIME } from "./kana";
   import { readerConfig } from "./readerConfig.svelte";
   import { calculatePopupLayout, type PopupPlacement } from "./popupLayout";
   import { cursorExitHider } from "./popupHover";
@@ -195,11 +196,16 @@
   });
 
   const popupHotkeys = $derived(
-    [hotkeyConfig.mineEntry1, hotkeyConfig.mineEntry2, hotkeyConfig.mineEntry3, hotkeyConfig.playEntryAudio].filter(Boolean),
+    readerHotkeys.filter((binding) => binding.section === "Popup").map(({ key }) => hotkeyConfig[key]).filter(Boolean),
   );
 
-  function onPopupHotkey(key: string) {
+  function onPopupHotkey(key: string, repeat = false) {
     const view = popups.length ? popupViews[popups.length - 1] : paneView;
+    if (key === hotkeyConfig.previousEntry || key === hotkeyConfig.nextEntry) {
+      view?.entryAction(key === hotkeyConfig.previousEntry ? "previous" : "next");
+      return;
+    }
+    if (repeat) return;
     if (key === hotkeyConfig.mineEntry1) view?.entryAction("mine", 0);
     else if (key === hotkeyConfig.mineEntry2) view?.entryAction("mine", 1);
     else if (key === hotkeyConfig.mineEntry3) view?.entryAction("mine", 2);
@@ -207,14 +213,14 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.altKey || e.metaKey || document.querySelector("dialog[open]")) return;
+    if (e.defaultPrevented || e.isComposing || document.querySelector("dialog[open]")) return;
     const target = e.target as HTMLElement;
     if (target.closest("input, textarea, select, [contenteditable]")) return;
-    const key = normalizeHotkey(e.key);
+    const key = keyboardHotkey(e, popupHotkeys);
     const control = target.closest("button, a, [role='button'], summary");
     if (!popupHotkeys.includes(key) || (control && [" ", "Enter", "Tab"].includes(e.key))) return;
     e.preventDefault();
-    if (!e.repeat) onPopupHotkey(key);
+    onPopupHotkey(key, e.repeat);
   }
 
   $effect(() => {
@@ -236,11 +242,28 @@
         autocomplete="off"
         autocapitalize="off"
         spellcheck="false"
-        bind:value={query}
-        onfocus={() => invoke("set_japanese_ime", { enable: true })}
-        onblur={() => invoke("set_japanese_ime", { enable: false })}
+        value={query}
+        oninput={(e) => {
+          const input = e.currentTarget;
+          if (dictConfig.convertRomajiToKana && e instanceof InputEvent && !e.isComposing) {
+            const { kanaString, newSelectionStart } = convertToKanaIME(input.value, input.selectionStart!);
+            input.value = kanaString;
+            input.setSelectionRange(newSelectionStart, newSelectionStart);
+          }
+          query = input.value;
+        }}
+        onfocus={() => {
+          if (dictConfig.autoSwitchJapaneseIME) invoke("set_japanese_ime", { enable: true });
+        }}
+        onblur={() => {
+          if (dictConfig.autoSwitchJapaneseIME) invoke("set_japanese_ime", { enable: false });
+        }}
         onkeydown={(e) => {
-          if (e.key === "Enter") runLookup();
+          if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
+          e.preventDefault();
+          if (dictConfig.convertRomajiToKana) query = convertToKana(query);
+          e.currentTarget.blur();
+          runLookup();
         }}
       />
     </label>
