@@ -706,6 +706,38 @@ fn cache_url() -> std::path::PathBuf {
     library::app_dir(app()).join("drive-sync.json")
 }
 
+// Move the sync cache from the former portable data directory on first launch.
+// Never overwrite a cache that already exists in the shared Hoshi Reader directory.
+pub(crate) fn migrate_legacy_cache(app: &tauri::AppHandle) {
+    let destination = library::app_dir(app).join("drive-sync.json");
+    if destination.exists() {
+        return;
+    }
+
+    let Ok(executable) = std::env::current_exe() else {
+        return;
+    };
+    let Some(parent) = executable.parent() else {
+        return;
+    };
+    let legacy = parent.join("Hoshi-Reader-Fork-data").join("drive-sync.json");
+    let Ok(data) = std::fs::read(&legacy) else {
+        return;
+    };
+    if sync_format::decode::<GoogleDriveSyncCache>(&data).is_err() {
+        return;
+    }
+
+    if let Some(directory) = destination.parent()
+        && std::fs::create_dir_all(directory).is_err()
+    {
+        return;
+    }
+    if storage::write_atomic(&destination, &data).is_ok() {
+        std::fs::remove_file(legacy).ok();
+    }
+}
+
 pub(super) fn save_cache() -> SyncResult<()> {
     let manager = shared();
     let cache = manager.cache.clone();
