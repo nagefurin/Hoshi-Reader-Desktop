@@ -9,7 +9,6 @@
     ["sasayaki", "Sasayaki"],
     ["presence", "Discord"],
     ["tts", "Tts"],
-    ["presence", "Discord"],
     ["backup", "Backup"],
     ["about", "About"],
   ] as const;
